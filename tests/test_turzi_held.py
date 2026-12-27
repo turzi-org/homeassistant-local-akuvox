@@ -235,3 +235,40 @@ async def test_a_relay_known_before_turzi_takes_it_forgets_its_state(
     # Never the last state polled: it would freeze while Turzi Access holds it.
     assert hass.states.get(switch).state == "unknown"
     assert hass.states.get("lock.testlab_intercom_front_gate").state == "unknown"
+
+
+# The query Turzi's controller writes on each relay and input key: a
+# contract with turzi-apps (infra/access-controller
+# test_contact_query_contract.py pins the same table, Architect 27/12).
+# Change both, in both repositories, or polling silently comes back.
+CONTROLLER_QUERIES = {
+    "RelayATriggered": "event=relay_triggered&mac=$mac&n=1",
+    "RelayAClosed": "event=relay_closed&mac=$mac&n=1",
+    "RelayBTriggered": "event=relay_triggered&mac=$mac&n=2",
+    "RelayBClosed": "event=relay_closed&mac=$mac&n=2",
+    "RelayCTriggered": "event=relay_triggered&mac=$mac&n=3",
+    "RelayCClosed": "event=relay_closed&mac=$mac&n=3",
+    "RelayDTriggered": "event=relay_triggered&mac=$mac&n=4",
+    "RelayDClosed": "event=relay_closed&mac=$mac&n=4",
+    "InputATriggered": "event=input_triggered&mac=$mac&n=1",
+    "InputAClosed": "event=input_closed&mac=$mac&n=1",
+    "InputBTriggered": "event=input_triggered&mac=$mac&n=2",
+    "InputBClosed": "event=input_closed&mac=$mac&n=2",
+    "InputCTriggered": "event=input_triggered&mac=$mac&n=3",
+    "InputCClosed": "event=input_closed&mac=$mac&n=3",
+    "InputDTriggered": "event=input_triggered&mac=$mac&n=4",
+    "InputDClosed": "event=input_closed&mac=$mac&n=4",
+}
+
+
+def test_turzis_queries_are_the_ones_its_controller_writes(
+    mock_device_config_factory: Any,
+) -> None:
+    from custom_components.local_akuvox.coordinator import _turzi_query
+
+    names = {n for n in ACTIONURL_KEYS if n.startswith(("Relay", "Input"))}
+    assert names == set(CONTROLLER_QUERIES)
+    for name, query in CONTROLLER_QUERIES.items():
+        assert _turzi_query(name) == query, name
+        url = f"http://10.0.1.40:8090/akuvox/event?{query}"
+        assert held_by_turzi(mock_device_config_factory(**{ACTIONURL_KEYS[name]: url}))
