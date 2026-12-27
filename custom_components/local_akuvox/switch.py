@@ -145,7 +145,11 @@ class AkuvoxRelaySwitch(AkuvoxEntity, SwitchEntity):
         """Handle updated data from the coordinator."""
         if self.coordinator.data and self.coordinator.data.relay_status:
             status = self.coordinator.data.relay_status.get(self._relay_key)
-            if status is not None:
+            if status is None and self.coordinator.turzi_held:
+                # Turzi Access holds this relay (#3810): unknown here, never
+                # the last state polled. Still commandable.
+                self._attr_is_on = None
+            elif status is not None:
                 # Status is typically a dict with 'status' key or an int
                 if isinstance(status, dict):
                     status = status.get("status", 0)

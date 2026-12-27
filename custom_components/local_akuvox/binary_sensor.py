@@ -222,6 +222,15 @@ class AkuvoxInputSensor(AkuvoxEntity, BinarySensorEntity):
         self._attr_is_on = self._triggered != self._invert
 
     @property
+    def available(self) -> bool:
+        """Unavailable while Turzi Access holds the panel's inputs (#3810).
+
+        Their state comes from Turzi Access then; this one is neither
+        polled nor told by the panel, so it would only go stale.
+        """
+        return super().available and not self.coordinator.turzi_held
+
+    @property
     def input_letter(self) -> str:
         """Return the input letter for event matching."""
         return self._input_letter

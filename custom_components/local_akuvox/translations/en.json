@@ -603,5 +603,11 @@
     "invalid_setting": {
       "message": "The device rejected the settings: {error}"
     }
+  },
+  "issues": {
+    "turzi_access_holds": {
+      "title": "Turzi Access reads the relays and inputs of {name}",
+      "description": "Turzi Access holds this panel's relay and input callbacks, so their state now comes from the Turzi Access entities (Turzi bridge integration). This integration stops polling them. Its input sensors for this panel are unavailable, and its relay switches and locks still open the door but show no state. Use the Turzi Access entities in automations that read a door. Codes, cards, users and buttons work as before. This note goes away by itself if the panel's callbacks point back here."
+    }
   }
 }

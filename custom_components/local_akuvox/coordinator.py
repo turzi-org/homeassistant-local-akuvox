@@ -13,6 +13,7 @@ from typing import Any
 
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     UpdateFailed,
@@ -30,6 +31,7 @@ from pylocal_akuvox import (
 )
 
 from .const import (
+    ACTIONURL_KEYS,
     CONFIG_KEY_LOCATION,
     CONFIG_KEY_RELAY_HOLD_DELAY,
     CONFIG_KEY_RELAY_MODE_SUFFIX,
@@ -55,6 +57,37 @@ _USER_CACHE_TTL_SECONDS = 300  # 5 minutes
 # has to be re-read now and then: the input trigger levels live in it and
 # are edited on the device itself, where nothing tells us.
 _CONFIG_CACHE_TTL_SECONDS = 3600  # 1 hour
+
+# The Action URL keys of the relays and inputs: whoever holds them is told
+# each relay and input change by the panel itself.
+_RELAY_INPUT_URL_KEYS = tuple(
+    key for name, key in ACTIONURL_KEYS.items() if name.startswith(("Relay", "Input"))
+)
+
+
+def held_elsewhere(device_config: Any, webhook_id: str | None) -> bool:
+    """Whether another system holds the panel's relay and input callbacks.
+
+    Turzi Access (turzi-apps#3810) takes a panel's relay and input Action
+    URLs and gives Home Assistant their state from the building's broker.
+    A relay or input key holding a URL that is not this integration's own
+    webhook is how it is told, the same way Turzi's controller tells its
+    own URLs from someone else's.
+
+    Args:
+        device_config: The panel's config.
+        webhook_id: This entry's webhook id, enabled or not, or None.
+
+    Returns:
+        True if a relay or input callback points somewhere else.
+
+    """
+    own = f"/api/webhook/{webhook_id}" if webhook_id else None
+    for key in _RELAY_INPUT_URL_KEYS:
+        url = str(device_config.get(key, "") or "").strip()
+        if url and (own is None or own not in url):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -246,12 +279,15 @@ class AkuvoxDataUpdateCoordinator(
         self,
         hass: HomeAssistant,
         device: AkuvoxDevice,
+        webhook_id: str | None = None,
     ) -> None:
         """Initialize the coordinator.
 
         Args:
             hass: The Home Assistant instance.
             device: The AkuvoxDevice instance for API calls.
+            webhook_id: This entry's webhook id, to tell its own Action
+                URLs from another system's.
 
         """
         super().__init__(
@@ -271,6 +307,11 @@ class AkuvoxDataUpdateCoordinator(
         self._config_refresh_requested: bool = False
         self._last_config_fetch: float | None = None
         self.relay_settings: dict[str, dict[str, Any]] = {}
+        self._webhook_id = webhook_id
+        # Turzi Access holds the relay and input callbacks (#3810): their
+        # state comes from it, so they are not polled here.
+        self.turzi_held: bool = False
+        self._cached_relay_keys: list[str] | None = None
 
     def get_user_by_pin(self, pin: str) -> User | None:
         """Look up a user by their private PIN from the cache.
@@ -351,6 +392,46 @@ class AkuvoxDataUpdateCoordinator(
                 )
         self._cached_relay_configs = relay_configs
         self._cached_input_triggers = _build_input_triggers(device_config)
+        self._set_turzi_held(held_elsewhere(device_config, self._webhook_id))
+
+    def _set_turzi_held(self, held: bool) -> None:
+        """Stop or resume polling relays and inputs, and say why.
+
+        While held, the coordinator wakes only to re-read the config, as
+        often as it would anyway, so a panel given back is polled again.
+        A Repairs note says where the state comes from now.
+        """
+        if held == self.turzi_held:
+            return
+        self.turzi_held = held
+        self.update_interval = timedelta(
+            seconds=_CONFIG_CACHE_TTL_SECONDS if held else DEFAULT_SCAN_INTERVAL,
+        )
+        mac = (
+            self._cached_device_info.mac_address.lower().replace(":", "")
+            if self._cached_device_info is not None
+            else ""
+        )
+        issue_id = f"turzi_access_holds_{mac}"
+        name = self._cached_device_name or mac
+        if held:
+            _LOGGER.info(
+                "%s: Turzi Access holds the relay and input callbacks; "
+                "no longer polling them",
+                name,
+            )
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                issue_id,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key="turzi_access_holds",
+                translation_placeholders={"name": name},
+            )
+        else:
+            _LOGGER.info("%s: relay and input callbacks are back; polling", name)
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
 
     def _apply_default_config(
         self,
@@ -504,8 +585,104 @@ class AkuvoxDataUpdateCoordinator(
             ConfigEntryAuthFailed: On authentication errors.
 
         """
+        if self.turzi_held and self._cached_relay_keys is not None:
+            # Held by Turzi Access: no relay poll. The keys stay, so the
+            # entities stay; their state is unknown here, never guessed.
+            self._config_refresh_requested = True
+            return await self._async_update_held(
+                dict.fromkeys(self._cached_relay_keys),
+            )
+        relay_status = await self._async_fetch_relay_status()
+        self._cached_relay_keys = list(relay_status)
+
+        if self._cached_device_info is None:
+            try:
+                self._cached_device_info = await self.device.get_info()
+            except AkuvoxAuthenticationError as err:
+                raise ConfigEntryAuthFailed(
+                    f"Authentication failed: {err}",
+                ) from err
+            except (
+                AkuvoxConnectionError,
+                AkuvoxDeviceError,
+                AkuvoxParseError,
+                AkuvoxUnsupportedError,
+            ) as err:
+                raise UpdateFailed(
+                    f"Failed to get device info: {err}",
+                ) from err
+
+        await self._async_fetch_device_config(relay_status)
+        if self.turzi_held:
+            return await self._async_update_held(
+                dict.fromkeys(relay_status),
+                fetched=True,
+            )
+
+        await self._async_fetch_users()
+
+        input_status = await self._async_fetch_input_status()
+
+        return AkuvoxCoordinatorData(
+            device_info=self._cached_device_info,
+            relay_status=relay_status,
+            device_name=self._cached_device_name or "",
+            relay_configs=self._cached_relay_configs or {},
+            users=list(self._cached_users),
+            input_status=input_status,
+            input_triggers=dict(self._cached_input_triggers),
+        )
+
+    async def _async_update_held(
+        self,
+        relay_status: dict[str, Any],
+        *,
+        fetched: bool = False,
+    ) -> AkuvoxCoordinatorData:
+        """One update of a panel whose relays and inputs Turzi Access holds.
+
+        Everything else goes on: its config (which also says when it is
+        given back), its users. Relay and input state is not read.
+
+        Args:
+            relay_status: The relay keys, each with no state.
+            fetched: The config was already read in this update.
+
+        Returns:
+            AkuvoxCoordinatorData with no relay or input state.
+
+        """
+        if not fetched:
+            await self._async_fetch_device_config(relay_status)
+        await self._async_fetch_users()
+        if not self.turzi_held:
+            # Given back during this update: the next one polls as before.
+            self.update_interval = timedelta(seconds=DEFAULT_SCAN_INTERVAL)
+        if self._cached_device_info is None:
+            raise UpdateFailed("No device info yet")
+        return AkuvoxCoordinatorData(
+            device_info=self._cached_device_info,
+            relay_status=relay_status,
+            device_name=self._cached_device_name or "",
+            relay_configs=self._cached_relay_configs or {},
+            users=list(self._cached_users),
+            input_status={},
+            input_triggers=dict(self._cached_input_triggers),
+        )
+
+    async def _async_fetch_relay_status(self) -> dict[str, Any]:
+        """Read the relays' state, which also says the device answers.
+
+        Returns:
+            The relay status dict.
+
+        Raises:
+            UpdateFailed: On connection, device, or parse errors.
+            ConfigEntryAuthFailed: On authentication errors.
+
+        """
         try:
-            relay_status = await self.device.get_relay_status()
+            return await self.device.get_relay_status()
         except AkuvoxAuthenticationError as err:
             self._was_unavailable = True
             raise ConfigEntryAuthFailed(
@@ -531,36 +708,3 @@ class AkuvoxDataUpdateCoordinator(
             raise UpdateFailed(
                 f"Unsupported by device: {err}",
             ) from err
-
-        if self._cached_device_info is None:
-            try:
-                self._cached_device_info = await self.device.get_info()
-            except AkuvoxAuthenticationError as err:
-                raise ConfigEntryAuthFailed(
-                    f"Authentication failed: {err}",
-                ) from err
-            except (
-                AkuvoxConnectionError,
-                AkuvoxDeviceError,
-                AkuvoxParseError,
-                AkuvoxUnsupportedError,
-            ) as err:
-                raise UpdateFailed(
-                    f"Failed to get device info: {err}",
-                ) from err
-
-        await self._async_fetch_device_config(relay_status)
-
-        await self._async_fetch_users()
-
-        input_status = await self._async_fetch_input_status()
-
-        return AkuvoxCoordinatorData(
-            device_info=self._cached_device_info,
-            relay_status=relay_status,
-            device_name=self._cached_device_name or "",
-            relay_configs=self._cached_relay_configs or {},
-            users=list(self._cached_users),
-            input_status=input_status,
-            input_triggers=dict(self._cached_input_triggers),
-        )

@@ -518,6 +518,20 @@ def _create_device(entry: ConfigEntry) -> AkuvoxDevice:
     return create_device({**entry.data, **entry.options})
 
 
+def _webhook_id_of(entry: ConfigEntry) -> str | None:
+    """Return the entry's webhook id, enabled or not, or None.
+
+    Args:
+        entry: The config entry.
+
+    Returns:
+        The webhook id as a string, or None.
+
+    """
+    webhook_id = _get_config_value(entry, CONF_WEBHOOK_ID)
+    return str(webhook_id) if webhook_id else None
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -534,7 +548,11 @@ async def async_setup_entry(
     """
     device = _create_device(entry)
     await device.__aenter__()
-    coordinator = AkuvoxDataUpdateCoordinator(hass=hass, device=device)
+    coordinator = AkuvoxDataUpdateCoordinator(
+        hass=hass,
+        device=device,
+        webhook_id=_webhook_id_of(entry),
+    )
 
     try:
         await coordinator.async_config_entry_first_refresh()
