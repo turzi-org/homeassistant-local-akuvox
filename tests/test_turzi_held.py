@@ -20,12 +20,14 @@ from custom_components.local_akuvox.const import (
 )
 from custom_components.local_akuvox.coordinator import (
     AkuvoxDataUpdateCoordinator,
-    held_elsewhere,
+    held_by_turzi,
 )
 
 WEBHOOK_ID = "abc123"
 OURS = f"http://10.0.1.11:8123/api/webhook/{WEBHOOK_ID}?event=relay_a_triggered"
-TURZIS = "http://10.0.1.40:8090/akuvox/event?event=relay_triggered&n=1"
+TURZIS = "http://10.0.1.40:8090/akuvox/event?event=relay_triggered&mac=$mac&n=1"
+TURZIS_INPUT = "http://10.0.1.40:8090/akuvox/event?event=input_triggered&mac=$mac&n=1"
+NODE_RED = "http://10.0.1.11:1880/relay_a"
 RELAY_A = ACTIONURL_KEYS["RelayATriggered"]
 INPUT_A = ACTIONURL_KEYS["InputATriggered"]
 CODE = ACTIONURL_KEYS["ValidCodeEntered"]
@@ -38,20 +40,27 @@ def _device(info: DeviceInfo, relay_status: dict[str, Any], config: Any) -> Asyn
     device.get_info = AsyncMock(return_value=info)
     device.get_relay_status = AsyncMock(return_value=relay_status)
     device.get_device_config = AsyncMock(return_value=config)
+    device.list_users = AsyncMock(return_value=[])
     return device
 
 
-def test_a_url_that_is_not_ours_on_a_relay_or_input_is_held(
+def test_only_turzis_own_url_on_a_relay_or_input_is_a_hold(
     mock_device_config_factory: Any,
 ) -> None:
-    assert held_elsewhere(mock_device_config_factory(**{RELAY_A: TURZIS}), WEBHOOK_ID)
-    assert held_elsewhere(mock_device_config_factory(**{INPUT_A: TURZIS}), WEBHOOK_ID)
-    # Our own webhook, empty keys, or someone else's on a code key: not held.
-    assert not held_elsewhere(mock_device_config_factory(**{RELAY_A: OURS}), WEBHOOK_ID)
-    assert not held_elsewhere(mock_device_config_factory(), WEBHOOK_ID)
-    assert not held_elsewhere(mock_device_config_factory(**{CODE: TURZIS}), WEBHOOK_ID)
-    # With no webhook of ours, any relay URL is someone else's.
-    assert held_elsewhere(mock_device_config_factory(**{RELAY_A: OURS}), None)
+    f = mock_device_config_factory
+    assert held_by_turzi(f(**{RELAY_A: TURZIS}))
+    assert held_by_turzi(f(**{INPUT_A: TURZIS_INPUT}))
+    # Turzi's query is Turzi's at any address: a controller that moved.
+    moved = TURZIS.replace("10.0.1.40:8090", "192.168.1.9:80")
+    assert held_by_turzi(f(**{RELAY_A: moved}))
+    # Anyone else's is not: this webhook, Node-RED, an installer (QA Reader 4).
+    assert not held_by_turzi(f(**{RELAY_A: OURS}))
+    assert not held_by_turzi(f(**{RELAY_A: NODE_RED}))
+    assert not held_by_turzi(f())
+    # Turzi's query on the wrong key is not this key's: relay B's on relay A.
+    assert not held_by_turzi(f(**{RELAY_A: TURZIS.replace("n=1", "n=2")}))
+    # Nor a Turzi URL on a code key: codes are not what is polled.
+    assert not held_by_turzi(f(**{CODE: TURZIS}))
 
 
 async def test_a_held_panel_is_not_polled_and_its_relays_have_no_state(
@@ -65,9 +74,7 @@ async def test_a_held_panel_is_not_polled_and_its_relays_have_no_state(
         mock_relay_status,
         mock_device_config_factory(**{RELAY_A: TURZIS}),
     )
-    coordinator = AkuvoxDataUpdateCoordinator(
-        hass=hass, device=device, webhook_id=WEBHOOK_ID
-    )
+    coordinator = AkuvoxDataUpdateCoordinator(hass=hass, device=device)
 
     data = await coordinator._async_update_data()
     assert coordinator.turzi_held
@@ -85,6 +92,11 @@ async def test_a_held_panel_is_not_polled_and_its_relays_have_no_state(
     device.get_relay_status.assert_not_awaited()
     device._http.get.assert_not_awaited()
     assert device.get_device_config.await_count == 2
+    # Users are still read: everything but relays and inputs goes on.
+    coordinator._last_user_fetch = None
+    device.list_users.reset_mock()
+    await coordinator._async_update_data()
+    device.list_users.assert_awaited()
 
     issue = ir.async_get(hass).async_get_issue(
         DOMAIN,
@@ -104,9 +116,7 @@ async def test_a_panel_given_back_is_polled_again_and_the_note_goes(
         mock_relay_status,
         mock_device_config_factory(**{RELAY_A: TURZIS}),
     )
-    coordinator = AkuvoxDataUpdateCoordinator(
-        hass=hass, device=device, webhook_id=WEBHOOK_ID
-    )
+    coordinator = AkuvoxDataUpdateCoordinator(hass=hass, device=device)
     await coordinator._async_update_data()
 
     device.get_device_config = AsyncMock(
@@ -133,9 +143,7 @@ async def test_a_panel_nobody_holds_is_polled_as_before(
         mock_relay_status,
         mock_device_config_factory(**{RELAY_A: OURS}),
     )
-    coordinator = AkuvoxDataUpdateCoordinator(
-        hass=hass, device=device, webhook_id=WEBHOOK_ID
-    )
+    coordinator = AkuvoxDataUpdateCoordinator(hass=hass, device=device)
     data = await coordinator._async_update_data()
     assert not coordinator.turzi_held
     assert data.relay_status == mock_relay_status

@@ -60,32 +60,51 @@ _CONFIG_CACHE_TTL_SECONDS = 3600  # 1 hour
 
 # The Action URL keys of the relays and inputs: whoever holds them is told
 # each relay and input change by the panel itself.
-_RELAY_INPUT_URL_KEYS = tuple(
-    key for name, key in ACTIONURL_KEYS.items() if name.startswith(("Relay", "Input"))
-)
+_RELAY_INPUT_URL_KEYS = {
+    key: name for name, key in ACTIONURL_KEYS.items() if name.startswith(("Relay", "Input"))
+}
 
 
-def held_elsewhere(device_config: Any, webhook_id: str | None) -> bool:
-    """Whether another system holds the panel's relay and input callbacks.
+def _turzi_query(name: str) -> str:
+    """Return the query Turzi's controller writes on a relay or input key.
+
+    The controller's own (``drivers/akuvox.py`` ``_QUERY_TEMPLATES`` in
+    turzi-apps): ``RelayATriggered`` calls
+    ``...?event=relay_triggered&mac=$mac&n=1``, at whatever address the
+    controller has. The query, not the host, is what is Turzi's.
+
+    Args:
+        name: The key's logical name, such as ``RelayATriggered``.
+
+    Returns:
+        The query string, as stored on the panel.
+
+    """
+    kind, letter, state = name[:5].lower(), name[5], name[6:].lower()
+    return f"event={kind}_{state}&mac=$mac&n={ord(letter) - 64}"
+
+
+def held_by_turzi(device_config: Any) -> bool:
+    """Whether Turzi Access holds the panel's relay and input callbacks.
 
     Turzi Access (turzi-apps#3810) takes a panel's relay and input Action
     URLs and gives Home Assistant their state from the building's broker.
-    A relay or input key holding a URL that is not this integration's own
-    webhook is how it is told, the same way Turzi's controller tells its
-    own URLs from someone else's.
+    It is recognised by its own URL, the same way its controller tells
+    its URLs from someone else's: a URL of anyone else (this
+    integration's webhook, Node-RED, an installer's server) is not a
+    hold, so nothing stops polling for it.
 
     Args:
         device_config: The panel's config.
-        webhook_id: This entry's webhook id, enabled or not, or None.
 
     Returns:
-        True if a relay or input callback points somewhere else.
+        True if a relay or input key carries Turzi's URL.
 
     """
-    own = f"/api/webhook/{webhook_id}" if webhook_id else None
-    for key in _RELAY_INPUT_URL_KEYS:
+    for key, name in _RELAY_INPUT_URL_KEYS.items():
         url = str(device_config.get(key, "") or "").strip()
-        if url and (own is None or own not in url):
+        query = _turzi_query(name)
+        if url.endswith(("?" + query, "&" + query)):
             return True
     return False
 
@@ -279,15 +298,12 @@ class AkuvoxDataUpdateCoordinator(
         self,
         hass: HomeAssistant,
         device: AkuvoxDevice,
-        webhook_id: str | None = None,
     ) -> None:
         """Initialize the coordinator.
 
         Args:
             hass: The Home Assistant instance.
             device: The AkuvoxDevice instance for API calls.
-            webhook_id: This entry's webhook id, to tell its own Action
-                URLs from another system's.
 
         """
         super().__init__(
@@ -307,7 +323,6 @@ class AkuvoxDataUpdateCoordinator(
         self._config_refresh_requested: bool = False
         self._last_config_fetch: float | None = None
         self.relay_settings: dict[str, dict[str, Any]] = {}
-        self._webhook_id = webhook_id
         # Turzi Access holds the relay and input callbacks (#3810): their
         # state comes from it, so they are not polled here.
         self.turzi_held: bool = False
@@ -392,7 +407,7 @@ class AkuvoxDataUpdateCoordinator(
                 )
         self._cached_relay_configs = relay_configs
         self._cached_input_triggers = _build_input_triggers(device_config)
-        self._set_turzi_held(held_elsewhere(device_config, self._webhook_id))
+        self._set_turzi_held(held_by_turzi(device_config))
 
     def _set_turzi_held(self, held: bool) -> None:
         """Stop or resume polling relays and inputs, and say why.
