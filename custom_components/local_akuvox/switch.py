@@ -221,7 +221,8 @@ class AkuvoxAutolatchSwitch(AkuvoxEntity, SwitchEntity, RestoreEntity):
         
         # Restore previous state
         last_state = await self.async_get_last_state()
-        if last_state:
+        # "unavailable" (panel offline at shutdown) must not turn relocking off.
+        if last_state and last_state.state in ("on", "off"):
             self._attr_is_on = last_state.state == "on"
             
         # Push to coordinator
